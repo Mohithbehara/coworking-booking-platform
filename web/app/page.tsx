@@ -1,75 +1,23 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { api, ApiError, errorMessage } from "./api";
+import { Logo } from "./logo";
+import { formatDay, formatTime, localDate, timesFor, toInstant } from "./booking-time";
+import { useWaitlist, WaitlistPanel, type WaitlistEntry } from "./waitlist";
 
 type Member = { id: number; name: string; email: string };
-type Session = { member: Member; timezone: string; durations: number[] };
+type Session = { member: Member; timezone: string; durations: number[]; role: "user" | "admin" };
 type Desk = { id: number; label: string; grid_row: number; grid_column: number; available: boolean };
 type Availability = { starts_at: string; ends_at: string; desks: Desk[] };
 type Reservation = {
   id: string; starts_at: string; ends_at: string; cancelled_at: string | null; desks: string[];
 };
 
-class ApiError extends Error {
-  constructor(public status: number, message: string) { super(message); }
-}
-
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`/api${path}`, {
-    cache: "no-store",
-    ...options,
-    headers: options?.body ? { "Content-Type": "application/json" } : undefined,
-  });
-  if (!response.ok) {
-    const data = await response.json().catch(() => null);
-    throw new ApiError(response.status, typeof data?.detail === "string" ? data.detail : "The request could not be completed.");
-  }
-  return response.status === 204 ? undefined as T : response.json();
-}
-
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : "Something went wrong. Try again.";
-}
-
-function localDate(now: Date, timezone: string) {
-  return new Intl.DateTimeFormat("sv-SE", { timeZone: timezone }).format(now);
-}
-
-function toInstant(date: string, time: string, timezone: string) {
-  const base = new Date(`${date}T${time}:00Z`);
-  const formatter = new Intl.DateTimeFormat("en", { timeZone: timezone, timeZoneName: "longOffset" });
-  const offsetAt = (instant: Date) =>
-    formatter.formatToParts(instant).find(part => part.type === "timeZoneName")?.value.slice(3) || "+00:00";
-  const corrected = new Date(`${date}T${time}:00${offsetAt(base)}`);
-  return `${date}T${time}:00${offsetAt(corrected)}`;
-}
-
-const timeChoices = Array.from({ length: 18 }, (_, index) =>
-  `${String(9 + Math.floor(index / 2)).padStart(2, "0")}:${index % 2 ? "30" : "00"}`);
-
-function timesFor(date: string, duration: number, timezone: string) {
-  const day = new Date(`${date}T00:00:00Z`).getUTCDay();
-  if (!date || day === 0 || day === 6) return [];
-  const now = Date.now();
-  return timeChoices.filter((time, index) =>
-    index * 30 + duration <= 540 && Date.parse(toInstant(date, time, timezone)) > now);
-}
-
-function formatTime(value: string, timezone: string) {
-  return new Intl.DateTimeFormat("en", { timeZone: timezone, hour: "numeric", minute: "2-digit" }).format(new Date(value));
-}
-
-function formatDay(value: string, timezone: string) {
-  return new Intl.DateTimeFormat("en", {
-    timeZone: timezone, weekday: "short", month: "short", day: "numeric", year: "numeric",
-  }).format(new Date(value));
-}
-
-function Logo() {
-  return <div className="brand"><span className="mark" aria-hidden="true"><i /><i /><i /><i /></span>Common Ground</div>;
-}
-
 export default function Home() {
+  const router = useRouter();
   const [session, setSession] = useState<Session | null>();
   const [startupError, setStartupError] = useState("");
   const [email, setEmail] = useState("");
@@ -93,8 +41,13 @@ export default function Home() {
     setStartupError("");
     try {
       await api<Member>("/session", { method: "POST", body: JSON.stringify({ email, password }) });
-      setSession(await api<Session>("/session"));
+      const signedIn = await api<Session>("/session");
       setPassword("");
+      if (signedIn.role === "admin") {
+        router.replace("/admin");
+      } else {
+        setSession(signedIn);
+      }
     } catch (error) {
       setLoginError(errorMessage(error));
     } finally {
@@ -119,6 +72,7 @@ export default function Home() {
             {(loginError || startupError) && <p className="notice error" role="alert">{loginError || startupError}</p>}
             <button className="primary" disabled={signingIn}>{signingIn ? "Signing in…" : "Sign in"}</button>
           </form>}
+        <p>New to Common Ground? <Link href="/signup">Create an account</Link></p>
       </section>
     </main>
   </>;
@@ -126,7 +80,11 @@ export default function Home() {
 
 function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => void }) {
   const { member, timezone, durations } = session;
-  const [tab, setTab] = useState<"floor" | "bookings">("floor");
+  const [tab, setTab] = useState<"floor" | "bookings" | "details">("floor");
+  const [profileOpen, setProfileOpen] = useState(false);
+  const profile = useRef<HTMLDivElement>(null);
+  const profileButton = useRef<HTMLButtonElement>(null);
+  const initials = member.name.trim().split(/\s+/).slice(0, 2).map(part => part[0]).join("");
   const [duration, setDuration] = useState(durations[0]);
   const [date, setDate] = useState(() => {
     const now = new Date();
@@ -144,6 +102,7 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   const [message, setMessage] = useState("");
   const [problem, setProblem] = useState("");
   const [requestVersion, setRequestVersion] = useState(0);
+  const waitlist = useWaitlist(requestVersion);
   const [cancelTarget, setCancelTarget] = useState<Reservation | null>(null);
   const allowedTimes = timesFor(date, duration, timezone);
   const chosenTime = allowedTimes.includes(time) ? time : (allowedTimes[0] || "");
@@ -152,6 +111,12 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   const chosenDesks = availability?.desks.filter(desk => selected.includes(desk.id)) ?? [];
   const upcoming = (bookings ?? []).filter(booking => !booking.cancelled_at && Date.parse(booking.starts_at) > Date.now()).reverse();
   const history = (bookings ?? []).filter(booking => !upcoming.includes(booking));
+  const soldOut = availability?.desks.every(desk => !desk.available) ?? false;
+  const hasOffer = waitlist.entries?.some(entry => entry.offer && Date.parse(entry.offer.expires_at) > Date.now());
+  const existingEntry = waitlist.entries?.some(entry =>
+    (entry.status === "queued" || entry.status === "offered") &&
+    Date.parse(entry.starts_at) === Date.parse(start) &&
+    Date.parse(entry.ends_at) - Date.parse(entry.starts_at) === duration * 60_000);
 
   useEffect(() => {
     if (!start || tab !== "floor") return;
@@ -171,6 +136,17 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
     return () => controller.abort();
   }, [tab, requestVersion]);
 
+  useEffect(() => {
+    if (!profileOpen) return;
+    function closeFromOutside(event: PointerEvent) {
+      if (event.target instanceof Node && !profile.current?.contains(event.target)) {
+        setProfileOpen(false);
+      }
+    }
+    document.addEventListener("pointerdown", closeFromOutside);
+    return () => document.removeEventListener("pointerdown", closeFromOutside);
+  }, [profileOpen]);
+
   function clearFloor() {
     setAvailability(null);
     setSelected([]);
@@ -179,7 +155,8 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
     setRequestVersion(version => version + 1);
   }
 
-  function switchTab(nextTab: "floor" | "bookings") {
+  function switchTab(nextTab: typeof tab) {
+    setProfileOpen(false);
     if (tab === nextTab) return;
     clearFloor();
     setBookings(null);
@@ -216,6 +193,33 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
     }
   }
 
+  async function updateWaitlist(action: "join" | "leave" | "accept", id?: string) {
+    setBusy(true);
+    setProblem("");
+    setMessage("");
+    try {
+      if (action === "join") {
+        const entry = await api<WaitlistEntry>("/waitlist", {
+          method: "POST",
+          body: JSON.stringify({ start, duration }),
+        });
+        switchTab("bookings");
+        setMessage(entry.offer ? "A desk offer is ready for this time." : "You joined the waitlist for this time.");
+      } else if (action === "accept") {
+        const booking = await api<Reservation>(`/waitlist/offers/${id}/accept`, { method: "POST" });
+        setMessage(`Reservation confirmed for ${booking.desks.join(", ")}.`);
+      } else {
+        await api(`/waitlist/${id}`, { method: "DELETE" });
+        setMessage("You left the waitlist for this time.");
+      }
+    } catch (error) {
+      setProblem(errorMessage(error));
+    } finally {
+      setRequestVersion(version => version + 1);
+      setBusy(false);
+    }
+  }
+
   async function cancel() {
     if (!cancelTarget) return;
     setBusy(true);
@@ -234,6 +238,7 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   }
 
   async function logout() {
+    setProfileOpen(false);
     setBusy(true);
     try {
       await api("/session", { method: "DELETE" });
@@ -247,33 +252,88 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
   function bookingList(items: Reservation[]) {
     return items.map(booking => {
       const canCancel = upcoming.includes(booking);
+      const confirming = cancelTarget?.id === booking.id;
+      const [firstDesk] = booking.desks;
       return <article className="booking" key={booking.id}>
-        <div><h3>{booking.desks.join(" · ")}</h3>
-          <p>{formatDay(booking.starts_at, timezone)} · {formatTime(booking.starts_at, timezone)}–{formatTime(booking.ends_at, timezone)}</p></div>
-        {canCancel ? <button className="secondary" disabled={busy} onClick={() => setCancelTarget(booking)}>Cancel booking</button> :
-          <span className="status">{booking.cancelled_at ? "Cancelled" : Date.parse(booking.ends_at) > Date.now() ? "In progress" : "Past"}</span>}
+        <div className="booking-row">
+          <div className="booking-info">
+            <h3>{formatDay(booking.starts_at, timezone)}</h3>
+            <p>{formatTime(booking.starts_at, timezone)}–{formatTime(booking.ends_at, timezone)}</p>
+            {booking.desks.length === 1 ? <span className="desk-chip">{firstDesk}</span> :
+              <details className="desk-details">
+                <summary>{booking.desks.length} desks</summary>
+                <ul className="desk-chips" aria-label="Reserved desks">
+                  {booking.desks.map(desk => <li className="desk-chip" key={desk}>{desk}</li>)}
+                </ul>
+              </details>}
+          </div>
+          {canCancel ? !confirming && <button className="secondary booking-action" disabled={busy} onClick={() => setCancelTarget(booking)}>Cancel booking</button> :
+            <span className="status">{booking.cancelled_at ? "Cancelled" : Date.parse(booking.ends_at) > Date.now() ? "In progress" : "Past"}</span>}
+        </div>
+        {confirming && <div className="cancel-box" role="group" aria-label="Confirm cancellation">
+          <h4>Cancel this reservation?</h4>
+          <p>{booking.desks.length === 1 ? `Desk ${firstDesk} will be released.` : `All ${booking.desks.length} desks will be released.`}</p>
+          <div className="booking-actions">
+            <button className="secondary" onClick={() => setCancelTarget(null)} disabled={busy}>Keep booking</button>
+            <button className="danger" onClick={cancel} disabled={busy}>{busy ? "Cancelling…" : "Cancel reservation"}</button>
+          </div>
+        </div>}
       </article>;
     });
   }
 
   return <>
-    <header className="top"><div className="bar">
+    <header className="top"><div className="bar workspace-bar">
       <Logo />
       <nav aria-label="Main navigation">
         <button aria-current={tab === "floor" ? "page" : undefined} onClick={() => switchTab("floor")} disabled={busy}>Book a desk</button>
         <button aria-current={tab === "bookings" ? "page" : undefined} onClick={() => switchTab("bookings")} disabled={busy}>My bookings</button>
       </nav>
-      <div className="account"><span className="avatar" title={member.name} aria-label={member.name}>{member.name.split(" ").map(part => part[0]).join("")}</span><button onClick={logout} disabled={busy}>Sign out</button></div>
+      <div className="account" ref={profile}
+        onBlur={event => {
+          if (!event.currentTarget.contains(event.relatedTarget)) setProfileOpen(false);
+        }}
+        onKeyDown={event => {
+          if (event.key === "Escape" && profileOpen) {
+            setProfileOpen(false);
+            profileButton.current?.focus();
+          }
+        }}>
+        <button ref={profileButton} className="profile-trigger" type="button"
+          aria-expanded={profileOpen} aria-controls="profile-options" disabled={busy}
+          onClick={() => setProfileOpen(open => !open)}>
+          <span className="avatar" aria-hidden="true">{initials}</span>
+          Account
+          <span className="profile-chevron" aria-hidden="true" />
+        </button>
+        <div id="profile-options" className="profile-options" hidden={!profileOpen}>
+          <div className="account-identity">
+            <strong>{member.name}</strong>
+            <span>{member.email}</span>
+          </div>
+          <button type="button" aria-current={tab === "details" ? "page" : undefined}
+            onClick={() => { profileButton.current?.focus(); switchTab("details"); }}>Account details</button>
+          {session.role === "admin" && <Link href="/admin">Admin dashboard</Link>}
+          <button type="button" onClick={logout}>Sign out</button>
+        </div>
+      </div>
     </div></header>
     <main className="page">
       <div className="intro">
-        <span className="kicker">COMMON GROUND COWORKING</span>
-        <h1>{tab === "floor" ? "Book a desk" : "My bookings"}</h1>
-        <p>{tab === "floor" ? "Choose a time and pick your desks on the floor plan." : "View upcoming reservations and your booking history."}</p>
+        <h1>{tab === "details" ? "Account details" : tab === "floor" ? "Book a desk" : "My bookings"}</h1>
+        {tab === "floor" && <p>Choose a time and pick your desks on the floor plan.</p>}
+        {tab === "bookings" && <p>View upcoming reservations and your booking history.</p>}
       </div>
+      {tab !== "bookings" && hasOffer && <div className="notice success" role="status">
+        You have a desk offer.{" "}
+        <button type="button" className="text-button" onClick={() => switchTab("bookings")} disabled={busy}>View offer</button>
+      </div>}
       {message && <p className="notice success" role="status">{message}</p>}
       {problem && <div className="notice error" role="alert">{problem} {!busy && !cancelTarget && <button className="text-button" onClick={() => { setProblem(""); setRequestVersion(v => v + 1); }}>Refresh</button>}</div>}
-      {tab === "floor" ? <>
+      {tab === "details" ? <dl className="panel profile-details">
+        <div><dt>Name</dt><dd>{member.name}</dd></div>
+        <div><dt>Email</dt><dd>{member.email}</dd></div>
+      </dl> : tab === "floor" ? <>
         <div className="filters">
           <label>Date<input type="date" value={date} min={localDate(new Date(), timezone)} disabled={busy}
             onChange={event => { setDate(event.target.value); clearFloor(); }} /></label>
@@ -330,24 +390,35 @@ function Workspace({ session, onSignOut }: { session: Session; onSignOut: () => 
             <h2>Your reservation</h2>
             {availability && <div className="interval"><strong>{formatDay(availability.starts_at, timezone)}</strong>
               <span>{formatTime(availability.starts_at, timezone)}–{formatTime(availability.ends_at, timezone)} · {duration} min</span></div>}
+            {soldOut ? <>
+              <p>All desks are booked for this time. Join the waitlist for any desk in this exact slot.</p>
+              <button className="primary" disabled={busy} onClick={() => existingEntry ? switchTab("bookings") : void updateWaitlist("join")}>
+                {existingEntry ? "View waitlist entry" : "Join waitlist"}
+              </button>
+            </> : <>
             <div className="selection"><span>Selected desks</span><strong>{chosenDesks.length}</strong></div>
             {chosenDesks.length ? <div className="tags">{chosenDesks.map(desk => <span key={desk.id}>{desk.label}</span>)}</div> :
               <p className="hint">Choose one or more available desks on the floor plan.</p>}
             <button className="primary" onClick={confirm} disabled={!chosenDesks.length || busy}>{busy ? "Working…" : "Confirm reservation"}</button>
+            </>}
           </aside>
         </div>
-      </> : <section className="panel bookings-panel">
-        {bookings === null ? <p role="status">{problem ? "Bookings could not be loaded." : "Loading your bookings…"}</p> : <>
-          <h2>Upcoming</h2>{upcoming.length ? bookingList(upcoming) : <p className="hint">You have no upcoming bookings.</p>}
-          <h2 className="history">History</h2>{history.length ? bookingList(history) : <p className="hint">No past or cancelled bookings.</p>}
-        </>}
-        {cancelTarget && <div className="cancel-box" role="group" aria-label="Confirm cancellation">
-          <h3>Cancel this reservation?</h3>
-          <p>This releases all desks in the reservation ({cancelTarget.desks.join(", ")}).</p>
-          <button className="secondary" onClick={() => setCancelTarget(null)} disabled={busy}>Keep booking</button>
-          <button className="danger" onClick={cancel} disabled={busy}>{busy ? "Cancelling…" : "Cancel reservation"}</button>
-        </div>}
-      </section>}
+      </> : <div className="bookings-layout">
+        <section className="panel upcoming-panel" aria-labelledby="upcoming-title">
+          <h2 id="upcoming-title">Upcoming</h2>
+          {bookings === null ? <p className="booking-empty" role="status">{problem ? "Bookings could not be loaded." : "Loading your bookings…"}</p> :
+            upcoming.length ? <div className="booking-list">{bookingList(upcoming)}</div> :
+              <p className="booking-empty">You have no upcoming bookings.</p>}
+        </section>
+        <WaitlistPanel {...waitlist} busy={busy}
+          formatWindow={(start, end) => `${formatDay(start, timezone)} · ${formatTime(start, timezone)}–${formatTime(end, timezone)}`}
+          accept={id => void updateWaitlist("accept", id)} leave={id => void updateWaitlist("leave", id)} />
+        {bookings !== null && <details className="panel booking-history">
+          <summary><h2>History</h2><span className="status">{history.length}</span></summary>
+          {history.length ? <div className="booking-list">{bookingList(history)}</div> :
+            <p className="booking-empty">No past or cancelled bookings.</p>}
+        </details>}
+      </div>}
     </main>
   </>;
 }
